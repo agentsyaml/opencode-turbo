@@ -84,11 +84,14 @@ assert(failedV2Outcome("failed") && !failedV2Outcome("succeeded") && !failedV2Ou
 assert(completedV2Outcome("succeeded") && completedV2Outcome(undefined), "successful and legacy terminal states may show done")
 assert(!completedV2Outcome("failed") && !completedV2Outcome("interrupted"), "failed or stopped turn never shows done")
 
-const meter = phaseMeter()
+const { measure: meter, painted } = phaseMeter()
 let now = 5000
 for (const phase of ["waiting", "thinking", "writing", "arguments", "tool-a", "tool-b", "tool-a", "request", "thinking"]) {
   const first = meter(phase, now, 500)
   assert(first.elapsed === 0 && first.tokens === 0, `${phase} starts at zero`)
+  const duplicate = meter(phase, now + 100, 500)
+  assert(duplicate.elapsed === 0 && duplicate.tokens === 0, `${phase} stays at zero until painted`)
+  painted()
   assert(meter(phase, now + 100, 500).tokens === 500, `${phase} counts a single batch without another delta`)
   const next = meter(phase, now += 300, 524)
   assert(next.elapsed === 300 && next.tokens === 524, `${phase} includes its first batch exactly once`)
@@ -149,7 +152,10 @@ const rendererProbe = `
   async function frame(parts, expected) {
     content = parts
     refresh()
-    await panel.flush()
+    // Two notifications can arrive before OpenTUI paints a single frame.
+    refresh()
+    // flush waits for visual idle and can include the next 100ms timer tick.
+    await panel.renderOnce()
     const actual = panel.captureCharFrame().trim()
     if (!actual.includes(expected)) throw new Error(actual + " expected " + expected)
   }
@@ -157,7 +163,8 @@ const rendererProbe = `
     await panel.flush()
     const thought = { type: "reasoning", text: "abcd", time: { created: 1 } }
     await frame([thought], "Thinking · 0ms · 0 tokens")
-    await frame([thought], "1 token")
+    await panel.renderOnce()
+    if (!panel.captureCharFrame().includes("1 token")) throw new Error("first batch missing on second frame")
     steer()
     await frame([{ ...thought, text: "abcdefghijkl" }], "3 tokens")
     steer()
@@ -170,13 +177,17 @@ const rendererProbe = `
     steer()
     await frame([{ ...call, state: { status: "streaming", input: "a" } }], "1 token")
     await frame([call], "edit · 0ms · 0 tokens")
-    steer()
-    await frame([call], "7 tokens")
     await new Promise(resolve => setTimeout(resolve, 150))
     await panel.flush()
     if (!panel.captureCharFrame().includes("7 tokens")) throw new Error("single-batch input missing on timer refresh")
+    steer()
+    await frame([call], "7 tokens")
     await frame([{ ...call, id: "two" }], "edit · 0ms · 0 tokens")
     await frame([call], "edit · 0ms · 0 tokens")
+    content = [{ ...call, id: "three" }]
+    refresh()
+    await panel.flush()
+    if (!panel.captureCharFrame().includes("7 tokens")) throw new Error("same-label tool transition stalled")
     await frame([thought], "Thinking · 0ms · 0 tokens")
     await frame([], "Waiting · 0ms")
     requests = [{}]

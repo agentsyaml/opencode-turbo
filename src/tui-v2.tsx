@@ -1,5 +1,5 @@
 import type { Plugin as V2Plugin } from "@opencode/plugin/tui"
-import { createElement, spread } from "@opentui/solid"
+import { createElement, spread, useRenderer } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { isAbortError } from "./matcher"
 import { hasPendingUserRequest, panelRow, runningToolOf, updateToolTokenCache, type ToolTokenCache, type PartLike, type PanelState } from "./tui"
@@ -115,14 +115,17 @@ export function parseTurboToast(value: unknown): TurboToast | undefined {
 export function phaseMeter() {
   let previous: string | undefined
   let start = 0
-  return (key: string, now: number, total = 0) => {
+  let firstFrame = true
+  function measure(key: string, now: number, total = 0) {
     if (key !== previous) {
       previous = key
       start = now
-      return { elapsed: 0, tokens: 0 }
+      firstFrame = true
     }
+    if (firstFrame) return { elapsed: 0, tokens: 0 }
     return { elapsed: Math.floor((now - start) / 100) * 100, tokens: total }
   }
+  return { measure, painted() { firstFrame = false } }
 }
 
 export function reactiveTextNode(read: () => string, fg?: V2Plugin.Context["theme"]["text"]["muted"]) {
@@ -142,7 +145,14 @@ export function activePhase(turn: V2Turn) {
 
 function StatusLine(props: { context: V2Plugin.Context; sessionID: () => string }) {
   const [tick, setTick] = createSignal(0, { equals: false })
-  const measure = phaseMeter()
+  const { measure, painted } = phaseMeter()
+  // Data, sync and timer updates can all run before the terminal paints.
+  const renderer = useRenderer()
+  const afterPaint = () => {
+    painted()
+    setTick(Date.now())
+  }
+  onCleanup(() => renderer.off("frame", afterPaint))
   let cache: ToolTokenCache & { key?: string } = {}
   let disposed = false
   const compute = (): PanelState => {
@@ -161,7 +171,13 @@ function StatusLine(props: { context: V2Plugin.Context; sessionID: () => string 
     const phase = activePhase(turn)
     const kind = pending ? "request" : !generating ? "idle" : found ? "tool" : phase.kind
     const key = JSON.stringify([sessionID, turn.userID, turn.last?.id, kind, found?.callID ?? (kind === "arguments" ? phase.id : undefined)])
-    if (cache.key !== key) cache = { key }
+    if (cache.key !== key) {
+      cache = { key }
+      renderer.off("frame", afterPaint)
+      renderer.once("frame", afterPaint)
+      // Two distinct phases can have the same zero-state label.
+      renderer.requestRender()
+    }
     if (found) updateToolTokenCache(cache, found.tool, found.input)
     const working = kind === "writing" || kind === "arguments"
     const waiting = kind === "waiting" || kind === "request"
