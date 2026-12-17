@@ -8,9 +8,8 @@ turns — zero config required, all knobs optional.
 ## Why
 
 - **Explicit transient failures handle themselves.** When a session hits a
-  matching API, SQL, or connection/transport failure, the plugin captures what
-  the model already produced and re-sends a continuation prompt with the same
-  model, so the work resumes from where it stopped.
+  matching API, SQL, or connection/transport failure, the plugin queues a
+  continuation in the same session. It cannot resume the original network stream.
 - **You can see it working.** A single live status line in the sidebar shows
   exactly what OpenCode is doing right now — thinking, writing, running a
   tool — so a quiet screen never looks like a stuck one. Step away; come back
@@ -20,7 +19,7 @@ turns — zero config required, all knobs optional.
 
 ### Auto-recovery
 
-Recovers the response from the exact interruption point when a session hits
+Requests a continuation when a session hits
 a matching API, SQL, or connection/transport failure:
 
 - explicit `APIError` status codes: 400, 402, 403, 405, 408, 409, 422, 429
@@ -78,25 +77,22 @@ genuine user message arrives, after which later failures can recover again.
 
 ### Live status line
 
+With `emptyOutput` enabled, an `inactivity` interruption during reasoning can resume if no visible text or tool call was produced. User stops, shutdown and superseded runs never trigger this path.
+
 One status line in the sidebar, updating as parts stream in:
 
 - `🔧 bash · 12.5s` — the running tool with elapsed time; when the model set
   an explicit timeout it shows the budget too: `🔧 bash · 12.5s / 30s`; content
-  tools also show their input tokens: `🔧 edit · 2.5s · 567 tokens`; active
-  `task`/`subagent` calls with a prompt (including resumed calls) show its estimated size, e.g.
-  `🔧 task · 2.5s · ~567 prompt tokens` (not child-context or billing usage)
+  tools show estimated input tokens. `task`/`subagent` show the prompt size, not child-context usage.
 - `🤔 Thinking · 12.0s · 1,234 tokens` — elapsed time, then the estimated
   token count while reasoning
 - `⠋ Working · 3.2s · 567 tokens` — an animated spinner, the phase's elapsed
-  time, then the tokens accumulated between phases
-- `⏳ Waiting · 1.5s` — first-response phase
-- `✅ Done · 1m 30s · 14:30:22` — last turn's duration and local time
+  time, then new tokens within this phase
+- `⏳ Waiting · 1.5s` — waiting for model output, permission or a form response
+- `✅ Done · 1m 30s · 14:30:22` — from user message to idle, including tool steps; falls back to the final completion timestamp when idle is unavailable
 - `❌ Failed` — a terminally-failed turn is shown, never disguised as idle
 
-A new state replaces the shown one after a 300ms settle (killing
-rapid-transition flicker), while the shown numbers — spinner and timers —
-keep ticking live on every heartbeat, so the line never freezes and never
-looks stuck. Token counts are estimates (CJK-aware), not billing numbers.
+Each live phase starts at zero. The next refresh counts the current phase's content, including its first batch. Argument streaming and tool execution are separate. Steering a running turn does not change its phase or reset its counters. Done reports the full turn. Token estimates are not billing numbers.
 
 ### Notice toasts
 
@@ -107,14 +103,14 @@ session state.
 
 ## Install
 
-Supports OpenCode V1 **>=1.19.0** and the OpenCode V2 **2.0.27** API. The same package provides server recovery and the TUI status line; the server plugin automatically supplies its TUI companion.
+OpenCode **V2 only**, targeting the 2.5.1 API. The package provides server recovery and the TUI status line.
 
-### OpenCode V2 (recommended)
+If you still use OpenCode V1, stay on 0.2.1.
 
 Install the pinned release for the current CLI user:
 
 ```sh
-opencode plugin add @alexsun-top/opencode-turbo@0.2.1
+opencode plugin add @alexsun-top/opencode-turbo@0.3.0
 opencode plugin list
 ```
 
@@ -124,7 +120,7 @@ Alternatively, add it to the global server config at `~/.config/opencode/opencod
 
 ```json
 {
-  "plugins": ["@alexsun-top/opencode-turbo@0.2.1"]
+  "plugins": ["@alexsun-top/opencode-turbo@0.3.0"]
 }
 ```
 
@@ -133,7 +129,7 @@ To set options, use the package object form:
 ```json
 {
   "plugins": [{
-    "package": "@alexsun-top/opencode-turbo@0.2.1",
+    "package": "@alexsun-top/opencode-turbo@0.3.0",
     "options": { "stallTimeoutMs": 1800000, "emptyOutput": true }
   }]
 }
@@ -141,29 +137,7 @@ To set options, use the package object form:
 
 OpenCode watches server configuration, so a server restart is generally unnecessary. If the status line does not appear in an already-open terminal client, reopen that CLI.
 
-V2 terminal-client settings are read from the global `~/.config/opencode/cli.json`. This replaces the V1 `tui.json` / `tui.jsonc` location; migration happens only when `cli.json` does not exist, and old files are left in place. Do not create a project-local `cli.json`.
-
-See the [V2 plugin guide](https://opencode.ai/v2/docs/plugins), [V2 configuration reference](https://opencode.ai/v2/docs/config), and [V1 terminal-config migration notes](https://opencode.ai/v2/docs/migrate-v1#terminal-client-configuration).
-
-### OpenCode V1 (>=1.19.0)
-
-V1 uses the singular `plugin` key and tuple syntax for options:
-
-```json
-{
-  "plugin": ["@alexsun-top/opencode-turbo@0.2.1"]
-}
-```
-
-V1 options are the second tuple element:
-
-```json
-{
-  "plugin": [
-    ["@alexsun-top/opencode-turbo@0.2.1", { "stallTimeoutMs": 1800000, "emptyOutput": true }]
-  ]
-}
-```
+Terminal settings use the global `~/.config/opencode/cli.json`. See the [plugin guide](https://opencode.ai/docs/build/plugins).
 
 - `stallTimeoutMs` (default `1800000`, 30 min): event silence before the
   watchdog treats a session as stalled; `0` disables the watchdog.
@@ -173,17 +147,11 @@ The same options can be placed in the V2 package object shown above.
 
 ### Local development
 
-Point both versions at the package directory; V2 uses `plugins` (plural), while V1 uses `plugin` (singular). V2 resolves the shared server and TUI exports from the package directory, so do not point directly at `src/index.ts`.
+Point `plugins` at the package directory to load both exports, not at `src/index.ts`.
 
 ```json
 {
   "plugins": ["file:///path/to/opencode-turbo"]
-}
-```
-
-```json
-{
-  "plugin": ["file:///path/to/opencode-turbo"]
 }
 ```
 

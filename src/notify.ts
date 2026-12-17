@@ -5,7 +5,6 @@
 // notification-style events via toast: opencode's own retry loop and this
 // plugin's auto-recovery.
 
-import type { PluginInput } from "@opencode-ai/plugin"
 
 type ToastVariant = "info" | "success" | "warning" | "error"
 
@@ -38,12 +37,11 @@ export interface Notifications {
   dispose(): void
 }
 
-export function createNotifications(client: PluginInput["client"] | ((sessionID: string, toast: { title: string; message: string; variant: ToastVariant; duration: number }) => void | Promise<void>)): Notifications {
+export function createNotifications(send: (sessionID: string, toast: { title: string; message: string; variant: ToastVariant; duration: number }) => void | Promise<void>): Notifications {
   const slots = new Map<string, ToastSlot>()
 
   function showToast(sessionID: string, title: string, message: string, variant: ToastVariant, duration: number): void {
-    if (typeof client === "function") void Promise.resolve(client(sessionID, { title, message, variant, duration })).catch(() => {})
-    else client.tui.showToast({ body: { title, message, variant, duration } }).catch(() => {})
+    void Promise.resolve(send(sessionID, { title, message, variant, duration })).catch(() => {})
   }
 
   function flush(key: string, slot: ToastSlot): void {

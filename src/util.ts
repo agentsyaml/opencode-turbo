@@ -12,12 +12,13 @@ export function estimateTokens(text: string): number {
     chars++
     if (CJK_CHARACTER.test(char)) cjk++
   }
-  return Math.round(cjk + (chars - cjk) / 4)
+  return chars ? Math.max(1, Math.round(cjk + (chars - cjk) / 4)) : 0
 }
 
 export function formatDuration(ms: number): string {
   if (ms < 1_000) return `${Math.max(0, Math.round(ms))}ms`
   const s = ms / 1_000
   if (s < 60) return `${s.toFixed(1)}s`
-  return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`
+  const seconds = Math.round(s)
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }

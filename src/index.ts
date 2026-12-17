@@ -1,5 +1,3 @@
-import type { Hooks, Plugin as V1Plugin, PluginInput, PluginOptions } from "@opencode-ai/plugin"
-import type { Event } from "@opencode-ai/sdk"
 import type { Plugin } from "@opencode/plugin"
 import { appendFile, mkdir } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -18,7 +16,7 @@ async function log(message: string): Promise<void> {
   } catch {
   }
 }
-const plugin: V1Plugin = async ({ client }: PluginInput, options: PluginOptions = {}): Promise<Hooks> => {
+export function createEngine(runtime: RecoveryRuntime, options: Record<string, unknown>, send: Parameters<typeof createNotifications>[0]) {
   const stallTimeoutMs = typeof options.stallTimeoutMs === "number" && options.stallTimeoutMs >= 0 ? options.stallTimeoutMs : STALL_TIMEOUT_MS
   const emptyOutputEnabled = options.emptyOutput !== false
   const states = new Map<string, SessionState>()
@@ -34,9 +32,7 @@ const plugin: V1Plugin = async ({ client }: PluginInput, options: PluginOptions 
   const pluginStartedAt = Date.now()
   let abortRecoveryProbes: (sessionID: string) => void = () => {}
   const unknownParentPending = new Set<string>()
-  const notify = createNotifications(typeof (options as Record<string, unknown>).notificationSender === "function"
-    ? (options as Record<string, unknown>).notificationSender as (sessionID: string, toast: { title: string; message: string; variant: "info" | "success" | "warning" | "error"; duration: number }) => void | Promise<void>
-    : client)
+  const notify = createNotifications(send)
   void log("PLUGIN LOADED — opencode-turbo ready (recovery + stall watchdog + notifications)")
   const getState = (sessionID: string): SessionState => {
     const state = states.get(sessionID) ?? createState(); states.set(sessionID, state); return state
@@ -93,24 +89,6 @@ const plugin: V1Plugin = async ({ client }: PluginInput, options: PluginOptions 
     state.lastErrorKey = undefined; state.lastErrorTime = 0
     clearSessionPending(sessionID)
   }
-  const runtime: RecoveryRuntime = {
-    statusRequired: (options as Record<string, unknown>).statusRequired === true,
-    messages: async (sessionID, signal) => {
-      const response = await client.session.messages({ path: { id: sessionID }, signal } as never)
-      if (response.error) throw response.error
-      return (response.data ?? []) as MessageLike[]
-    },
-    status: async (_sessionID, signal) => {
-      const response = await client.session.status({ signal } as never)
-      if (response.error) throw response.error
-      const status = (response.data as Record<string, { type?: string }> | undefined)?.[_sessionID]?.type
-      return typeof status === "string" ? status : undefined
-    },
-    prompt: async ({ sessionID, messageID, model, agent, parts }) => {
-      const response = await client.session.prompt({ path: { id: sessionID }, body: { messageID, model, agent, parts } })
-      if (response.error) throw response.error
-    },
-  }
   const recovery = createRecovery({ runtime, log, notify, getState, isBlocked, cancelRecovery, states })
   abortRecoveryProbes = recovery.abortSession
   drainDeferred = recovery.drainDeferredRecoveries
@@ -158,16 +136,15 @@ const plugin: V1Plugin = async ({ client }: PluginInput, options: PluginOptions 
         unknownParentPending.add(requestSession)
         refreshPauseState()
         let lookupError: unknown
-        const res = await client.session.get({ path: { id: current } }).catch((error: unknown) => { lookupError = error; return undefined })
+        const info = await runtime.session?.(current).catch((error: unknown) => { lookupError = error; return undefined })
         if (!pendingUser.has(requestSession)) { unknownParentPending.delete(requestSession); refreshPauseState(); return }
-        if (!res || res.error || !res.data) {
-          const { name, message } = errorText(lookupError ?? res?.error)
+        if (!info) {
+          const { name, message } = errorText(lookupError)
           await log(`PARENT ${requestSession}: session lookup ${current} failed: ${name || "no response"}: ${message || "no session data"}`)
           unknownParentPending.delete(requestSession)
           refreshPauseState()
           return
         }
-        const info = res.data as { id?: string; parentID?: string }
         knownSessions.add(current)
         if (typeof info.parentID === "string" && info.parentID) parentBySession.set(current, info.parentID)
         else parentBySession.delete(current)
@@ -196,7 +173,7 @@ const plugin: V1Plugin = async ({ client }: PluginInput, options: PluginOptions 
     recovery.drainDeferredRecoveries()
   }
   return {
-    event: async ({ event }: { event: Event }): Promise<void> => {
+    event: async ({ event }: { event: { type: string; properties: object } }): Promise<void> => {
       if (disposed) return
       try {
         const p = (event.properties ?? {}) as Record<string, any>
@@ -329,9 +306,8 @@ const plugin: V1Plugin = async ({ client }: PluginInput, options: PluginOptions 
     },
   }
 }
-const entry: Plugin.Plugin & { server: V1Plugin } = {
+const entry: Plugin.Plugin = {
   id: "opencode-turbo",
-  server: plugin,
   setup: async (context) => (await import("./runtime/v2/server")).v2Setup(context),
 }
 

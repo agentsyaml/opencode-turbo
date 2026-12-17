@@ -1,6 +1,7 @@
 import type { MessageLike, PromptPart } from "../core"
 
 export interface RecoveryRuntime {
+  session?(sessionID: string): Promise<{ parentID?: string }>
   statusRequired?: boolean
   messages(sessionID: string, signal?: AbortSignal): Promise<MessageLike[]>
   status(sessionID: string, signal?: AbortSignal): Promise<string | undefined>
@@ -75,8 +76,13 @@ export function normalizeV2Messages(sessionID: string, messages: unknown): Messa
     }
   })
   const idle = source.at(-1)
-  const assistant = [...normalized].reverse().find((message) => message.info?.role === "assistant")
-  if (idle?.type === "idle" && idle.outcome === "failed" && assistant?.info) {
+  const assistant = normalized.at(-1)
+  if (idle?.type === "idle" && idle.outcome === "failed" && assistant?.info.role === "assistant") {
+    // A run can fail before its first step. Never attach that error to an earlier run.
+    for (let i = source.length - 2; i >= 0; i--) {
+      if (source[i].type === "idle") return normalized
+      if (source[i].type === "assistant") break
+    }
     assistant.info.error ??= normalizeV2Error(idle.error)
     assistant.info.finish ??= "error"
   }

@@ -348,7 +348,6 @@ console.log("ok: shared helpers (estimateTokens, formatDuration)")
 
 // TUI panel store helpers (pure).
 if (lastAssistantOf([{ type: "user" }, { id: "a1", type: "assistant", time: { completed: 1 } }])?.id !== "a1") { console.error("FAIL: lastAssistantOf"); process.exit(1) }
-if (lastAssistantOf([{ role: "assistant", id: "a2" }, { role: "user" }])?.id !== "a2") { console.error("FAIL: lastAssistantOf v1 role"); process.exit(1) }
 if (lastAssistantOf(undefined) !== undefined) { console.error("FAIL: lastAssistantOf empty"); process.exit(1) }
 if (!hasPendingUserRequest([{ id: "p1" }], [])) { console.error("FAIL: pending permission request"); process.exit(1) }
 if (!hasPendingUserRequest([], [{ id: "q1" }])) { console.error("FAIL: pending question request"); process.exit(1) }
@@ -359,14 +358,14 @@ if (textTokensOf([{ type: "text", text: "中文" }, { type: "text", text: "12345
 if (textTokensOf([{ type: "reasoning", text: "ignored" }, { type: "tool", tool: "bash" }]) !== 0) { console.error("FAIL: textTokensOf non-text"); process.exit(1) }
 if (textTokensOf(undefined) !== 0) { console.error("FAIL: textTokensOf empty"); process.exit(1) }
 const tool = runningToolOf([{ type: "tool", tool: "bash", callID: "c1", state: { status: "running" }, time: { ran: 1000 } }])
-if (tool?.name !== "bash" || tool.callID !== "c1" || tool.start !== 1000) { console.error("FAIL: runningToolOf"); process.exit(1) }
+if (tool?.name !== "bash" || tool.callID !== "c1") { console.error("FAIL: runningToolOf"); process.exit(1) }
 const timeoutTool = runningToolOf([{ type: "tool", tool: "bash", callID: "c8", state: { status: "running", input: { command: "ls", timeout: 30000 } } }])
 if (timeoutTool?.timeout !== 30000) { console.error("FAIL: runningToolOf timeout"); process.exit(1) }
 if (runningToolOf([{ type: "tool", tool: "bash", callID: "c9", state: { status: "running", input: { command: "ls" } } }])?.timeout !== undefined) { console.error("FAIL: runningToolOf no timeout"); process.exit(1) }
 if (runningToolOf([{ type: "tool", tool: "bash", callID: "c10", state: { status: "running", input: { command: "ls", timeout: 0 } } }])?.timeout !== undefined) { console.error("FAIL: runningToolOf zero timeout"); process.exit(1) }
 if (runningToolOf([{ type: "tool", tool: "bash", callID: "c11", state: { status: "running", input: "12345678" } }])?.timeout !== undefined) { console.error("FAIL: runningToolOf string input"); process.exit(1) }
 const unstable = runningToolOf([{ type: "tool", tool: "write", callID: "c2", state: { status: "pending" }, time: { start: 42 } }])
-if (unstable?.name !== "write" || unstable.callID !== "c2" || unstable.start !== undefined) { console.error("FAIL: runningToolOf unstable start"); process.exit(1) }
+if (unstable !== undefined) { console.error("FAIL: pending tool counted as running"); process.exit(1) }
 if (runningToolOf([{ type: "tool", tool: "bash", state: { status: "completed" } }]) !== undefined) { console.error("FAIL: runningToolOf completed"); process.exit(1) }
 if (runningToolOf(undefined) !== undefined) { console.error("FAIL: runningToolOf empty"); process.exit(1) }
 const tok = runningToolOf([{ type: "tool", tool: "write", callID: "c3", state: { status: "running", input: "12345678" } }])

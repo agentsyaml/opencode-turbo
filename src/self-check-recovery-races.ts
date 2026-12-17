@@ -1,5 +1,9 @@
 // Controlled-promise regressions for recovery ownership and readiness races.
-import type { PluginInput } from "@opencode-ai/plugin"
+export type PluginInput = { client: { tui?: { showToast(input: { body: { message: string } }): Promise<unknown> }; session: {
+  messages(input: { path: { id: string } }): Promise<{ data: MessageLike[]; error?: unknown }>
+  status(input: object): Promise<{ data: Record<string, { type?: string }>; error?: unknown }>
+  prompt(input: object): Promise<{ error?: unknown }>
+} } }
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -218,8 +222,19 @@ console.log("ok: recovery race regressions")
   const previousHome = process.env.HOME
   process.env.HOME = home
   try {
-    const { default: entry } = await import("./index.ts")
-    const plugin = entry.server
+    const { createEngine } = await import("./index.ts")
+    const plugin = ({ client }: PluginInput, options: Record<string, unknown>) => createEngine({
+      messages: async id => {
+        const result = await client.session.messages({ path: { id } })
+        if (result.error) throw result.error
+        return result.data
+      },
+      status: async id => (await client.session.status({})).data[id]?.type,
+      prompt: async body => {
+        const result = await client.session.prompt({ path: { id: body.sessionID }, body })
+        if (result.error) throw result.error
+      },
+    }, options, async (_, body) => { await client.tui?.showToast({ body }) })
     const gate = hold<unknown>(); let reads = 0; const prompts: unknown[] = []
     const client = { session: {
       messages: async () => ++reads <= 2 ? gate.promise : ({ data: [user("u"), empty("a")] }),
@@ -299,7 +314,7 @@ console.log("ok: recovery race regressions")
       await metadataHooks.event!({ event: userEvent as never })
       pendingRead.resolve({ data: [user("u2"), empty("a")] }); await pendingEmpty
       for (let i = 0; i < 30 && !promptCount; i++) await tick()
-      check(promptCount === 1, "repeated V1 user metadata does not invalidate pending empty-output recovery")
+      check(promptCount === 1, "repeated user metadata does not invalidate pending empty-output recovery")
       await metadataHooks.dispose?.()
     }
     {

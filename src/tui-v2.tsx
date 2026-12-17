@@ -2,7 +2,8 @@ import type { Plugin as V2Plugin } from "@opencode/plugin/tui"
 import { createElement, spread } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { isAbortError } from "./matcher"
-import { hasPendingUserRequest, panelRow, runningToolOf, textTokensOf, thinkingTokensOf, updateToolTokenCache, type PartLike, type PanelState } from "./tui"
+import { hasPendingUserRequest, panelRow, runningToolOf, updateToolTokenCache, type ToolTokenCache, type PartLike, type PanelState } from "./tui"
+import { estimateTokens } from "./util"
 import { turboRpc } from "./v2-rpc"
 
 type Message = ReturnType<V2Plugin.Context["data"]["session"]["message"]["list"]>[number]
@@ -15,11 +16,11 @@ export function v2PartsOf(message: Pick<Assistant, "content"> | undefined): Cont
   return message?.content ?? []
 }
 
-/** V2 writes one assistant message per model step; V1 kept a whole turn in one message. */
+/** One user turn may span several assistant steps. */
 export type V2Turn = {
-  /** First assistant step of the turn: the V1 equivalent of the assistant message start. */
+  /** Include the wait before the first model step. */
   start?: number
-  parts: PartLike[]
+  userID?: string
   live?: Assistant
   last?: Assistant
   outcome?: Idle["outcome"]
@@ -28,31 +29,39 @@ export type V2Turn = {
 
 export function v2Turn(messages: readonly Message[]): V2Turn {
   const ordered = [...messages].sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
-  let lastUser = -1
-  for (let index = ordered.length - 1; index >= 0; index--) if (ordered[index].type === "user") { lastUser = index; break }
-  const turn = lastUser < 0 ? ordered : ordered.slice(lastUser)
-  const assistants = turn.filter((message): message is Assistant => message.type === "assistant")
-  let live: Assistant | undefined
-  for (let index = assistants.length - 1; index >= 0; index--) if (!assistants[index].time.completed) { live = assistants[index]; break }
+  // V2 records steers as ordinary messages. Only idle separates executions.
+  let first: Message | undefined
+  let last: Assistant | undefined
   let idle: Idle | undefined
-  for (let index = turn.length - 1; index >= 0; index--) if (turn[index].type === "idle") { idle = turn[index] as Idle; break }
+  for (const message of ordered) {
+    if (message.type === "idle") {
+      idle = message
+      continue
+    }
+    if (message.type !== "user" && message.type !== "assistant" && message.type !== "synthetic") continue
+    if (idle) {
+      first = last = idle = undefined
+    }
+    first ??= message
+    if (message.type === "assistant") last = message
+  }
   return {
-    start: assistants[0]?.time?.created,
-    parts: normalizeV2Parts(assistants.flatMap((message) => message.content)),
-    live,
-    last: assistants.at(-1),
+    start: first?.time.created,
+    userID: first?.type === "assistant" ? undefined : first?.id,
+    live: !idle && last?.time.completed === undefined ? last : undefined,
+    last,
     outcome: idle?.outcome,
     idleAt: idle?.time?.created,
   }
 }
 
 export function v2Done(turn: V2Turn): { ms: number; at: string } | undefined {
-  const ended = turn.last?.time.completed ?? turn.idleAt
-  if (turn.live || !turn.start || ended === undefined || !completedV2Outcome(turn.outcome)) return undefined
+  const ended = turn.idleAt ?? turn.last?.time.completed
+  if (turn.live || !turn.last || turn.last.error || turn.start === undefined || ended === undefined ||
+      ended < turn.start || !completedV2Outcome(turn.outcome)) return undefined
   return { ms: ended - turn.start, at: new Date(ended).toLocaleTimeString() }
 }
 
-/** V2 abort errors carry `{ type: "aborted" }`; V1 named them MessageAbortedError. */
 export function isV2Abort(error: unknown): boolean {
   if (isAbortError(error)) return true
   return typeof error === "object" && error !== null && (error as { type?: unknown }).type === "aborted"
@@ -103,21 +112,17 @@ export function parseTurboToast(value: unknown): TurboToast | undefined {
   return { sessionID: toast.sessionID, title: toast.title, message: toast.message, variant, duration: toast.duration, location }
 }
 
-type Settled = { held?: PanelState; since: number; base: { tool: number; thinking: number; work: number; wait: number } }
-export function settledV2Row(state: PanelState, now: number, cache: Settled): string {
-  const kind = (s: PanelState) => s.tool ? "tool" : s.thinking > 0 ? "thinking" : s.working ? "working" : s.waiting ? "waiting" : s.done ? "done" : s.failed ? "failed" : "idle"
-  if (!cache.held || kind(state) === kind(cache.held) || now - cache.since >= 300) {
-    cache.held = state
-    cache.since = now
-    cache.base = { tool: state.tool?.elapsed ?? 0, thinking: state.thinkingElapsed ?? 0, work: state.workElapsed ?? 0, wait: state.waitElapsed ?? 0 }
-    return panelRow(state)
+export function phaseMeter() {
+  let previous: string | undefined
+  let start = 0
+  return (key: string, now: number, total = 0) => {
+    if (key !== previous) {
+      previous = key
+      start = now
+      return { elapsed: 0, tokens: 0 }
+    }
+    return { elapsed: Math.floor((now - start) / 100) * 100, tokens: total }
   }
-  const delta = now - cache.since
-  return panelRow({ ...cache.held, tool: cache.held.tool ? { ...cache.held.tool, elapsed: cache.base.tool + delta } : undefined,
-    thinkingElapsed: cache.held.thinkingElapsed === undefined ? undefined : cache.base.thinking + delta,
-    workElapsed: cache.held.workElapsed === undefined ? undefined : cache.base.work + delta,
-    waitElapsed: cache.held.waitElapsed === undefined ? undefined : cache.base.wait + delta,
-    workingSpin: Math.floor(now / 100) % 10 })
 }
 
 export function reactiveTextNode(read: () => string, fg?: V2Plugin.Context["theme"]["text"]["muted"]) {
@@ -126,55 +131,58 @@ export function reactiveTextNode(read: () => string, fg?: V2Plugin.Context["them
   return node
 }
 
+export function activePhase(turn: V2Turn) {
+  const part = turn.live?.content.at(-1)
+  if (part?.type === "tool" && part.state.status === "streaming") return { kind: "arguments", text: part.state.input, id: part.id }
+  if (part?.type === "reasoning" && part.time?.completed === undefined)
+    return { kind: "thinking", text: part.text }
+  if (part?.type === "text") return { kind: "writing", text: part.text }
+  return { kind: "waiting", text: "" }
+}
+
 function StatusLine(props: { context: V2Plugin.Context; sessionID: () => string }) {
-  const [tick, setTick] = createSignal(Date.now())
-  const anchors = new Map<string, { start: number; inputRef?: unknown; prompt?: string; tokens?: number; tokenLabel?: "prompt"; initialized?: boolean }>()
-  let waitStart = 0
-  let workStart = 0
-  const settle: Settled = { since: 0, base: { tool: 0, thinking: 0, work: 0, wait: 0 } }
+  const [tick, setTick] = createSignal(0, { equals: false })
+  const measure = phaseMeter()
+  let cache: ToolTokenCache & { key?: string } = {}
   let disposed = false
   const compute = (): PanelState => {
     const { context } = props
     const sessionID = props.sessionID()
-    const now = tick()
+    tick()
+    const now = performance.now()
     const turn = v2Turn(context.data.session.message.list(sessionID))
     const permission = context.data.session.permission.list(sessionID)
     const location = context.data.session.get(sessionID)?.location ?? context.location
     const forms = context.data.session.form.list(sessionID, location)
     const pending = v2Pending(permission, forms)
     const status = context.data.session.status(sessionID)
-    // The cached status can lag after a reload; a step that is still streaming
-    // is stronger evidence than a stale "idle", as in V1's message fallback.
-    const generating = status === "running" || (turn.live !== undefined && turn.outcome === undefined)
-    // Search the whole turn, like V1's single assistant message: tools from an
-    // earlier step stay in the turn, so the live step alone is not the whole story.
-    const found = !pending && generating ? runningToolOf(turn.parts) : undefined
-    let tool: PanelState["tool"]
-    if (found) {
-      let anchor = anchors.get(found.callID)
-      if (!anchor) { anchor = { start: found.start ?? now }; anchors.set(found.callID, anchor) }
-      updateToolTokenCache(anchor, found.tool, found.input)
-      tool = { name: found.name, elapsed: now - (found.start ?? anchor.start), tokens: anchor.tokens, tokenLabel: anchor.tokenLabel, timeout: found.timeout }
-    }
-    // Reasoning streams one step at a time; count the whole turn like V1 so the
-    // number grows with the response instead of resetting on every step.
-    const reasoning = turn.parts.some((p) => p.type === "reasoning" && p.time?.completed === undefined)
-    const thinking = !pending && generating && reasoning ? thinkingTokensOf(turn.parts) : 0
-    const start = turn.parts.find((p) => p.type === "reasoning")?.time?.created ?? turn.start
-    const hasOutput = turn.parts.some((p) => (p.type === "reasoning" || p.type === "text") ? !!p.text?.trim() : p.type === "tool")
-    const waiting = pending || (generating && !hasOutput)
-    const working = !pending && generating && !tool && thinking === 0 && !waiting
-    if (working && !workStart) workStart = now
-    if (!working) workStart = 0
-    if (waiting && !waitStart) waitStart = now
-    if (!waiting) waitStart = 0
+    const generating = turn.outcome === undefined && (status === "running" || !!turn.live)
+    const found = !pending && generating ? runningToolOf(normalizeV2Parts(v2PartsOf(turn.last))) : undefined
+    const phase = activePhase(turn)
+    const kind = pending ? "request" : !generating ? "idle" : found ? "tool" : phase.kind
+    const key = JSON.stringify([sessionID, turn.userID, turn.last?.id, kind, found?.callID ?? (kind === "arguments" ? phase.id : undefined)])
+    if (cache.key !== key) cache = { key }
+    if (found) updateToolTokenCache(cache, found.tool, found.input)
+    const working = kind === "writing" || kind === "arguments"
+    const waiting = kind === "waiting" || kind === "request"
+    const total = working || kind === "thinking" ? estimateTokens(phase.text) : cache.tokens
+    const { elapsed, tokens } = measure(key, now, total)
     const ended = v2Done(turn)
     const done = !pending && status === "idle" ? ended : undefined
-    const terminalFailure = failedV2Outcome(turn.outcome) || (!!turn.last?.error && !isV2Abort(turn.last.error))
-    return { tool, thinking, thinkingElapsed: start ? now - start : undefined, waiting, waitElapsed: waitStart ? now - waitStart : undefined, working, workElapsed: working ? now - workStart : undefined, workingSpin: Math.floor(now / 100) % 10, textTokens: working ? textTokensOf(turn.parts) : 0, done, failed: !pending && status === "idle" && terminalFailure }
+    const terminalFailure = failedV2Outcome(turn.outcome) ||
+      (turn.outcome === undefined && !!turn.last?.error && !isV2Abort(turn.last.error))
+    return {
+      tool: found && { name: found.name, elapsed, timeout: found.timeout,
+        tokens: cache.tokens === undefined ? undefined : tokens, tokenLabel: cache.tokenLabel },
+      thinking: kind === "thinking" ? tokens : 0,
+      thinkingElapsed: kind === "thinking" ? elapsed : undefined,
+      waiting, waitElapsed: elapsed, working, workElapsed: elapsed,
+      workingSpin: Math.floor(elapsed / 100) % 10, textTokens: working ? tokens : 0,
+      done, failed: !pending && status === "idle" && terminalFailure,
+    }
   }
   const line = createMemo(() => {
-    try { return settledV2Row(compute(), tick(), settle) } catch { return "🤖 idle" }
+    try { return panelRow(compute()) } catch { return "🤖 idle" }
   })
   const refresh = async () => {
     const sessionID = props.sessionID()
@@ -187,12 +195,6 @@ function StatusLine(props: { context: V2Plugin.Context; sessionID: () => string 
   }
   createEffect(() => {
     props.sessionID()
-    anchors.clear()
-    waitStart = 0
-    workStart = 0
-    settle.held = undefined
-    settle.since = 0
-    settle.base = { tool: 0, thinking: 0, work: 0, wait: 0 }
     void refresh()
   })
   const timer = setInterval(() => setTick(Date.now()), 100)

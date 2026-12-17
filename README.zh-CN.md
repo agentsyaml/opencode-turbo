@@ -7,7 +7,7 @@
 ## 为什么能降低焦虑
 
 - **明确的瞬态错误自己处理。** 会话遇到匹配的 API、SQL 或连接/传输错误时，
-  插件捕获模型已产出的内容，用同一模型重新发送续写提示，从断点处继续。
+  插件会在原会话中追加续写请求，无法恢复原来的网络连接。
 - **看得见它在干活。** 侧边栏一行实时状态，告诉你 OpenCode 此刻在做什么——
   推理、撰写、跑工具——安静的屏幕不再意味着卡死。放心走开，回来是完成的
   会话，而不是死掉的会话。
@@ -16,7 +16,7 @@
 
 ### 自动恢复
 
-会话遇到明确的 API、SQL 或连接/传输错误时，从断点处恢复回复：
+会话遇到以下 API、SQL 或连接/传输错误时，插件会请求续写：
 
 - 明确 `APIError` 的状态码：400、402、403、405、408、409、422、429
   （以及 500、502、503、504、524、529）；没有状态码时只接受少数明确的服务端
@@ -56,23 +56,22 @@ TLS/证书错误只有精确的 Bun 错误码并搭配精确的
 
 ### 实时状态行
 
+启用 `emptyOutput` 后，如果 OpenCode 因长时间无活动（`inactivity`）中断推理，且尚未输出正文或调用工具，插件可自动续跑。手动停止、关机或被新任务取代都不会触发这条恢复路径。
+
 侧边栏常驻一行，随流式输出实时刷新：
 
 - `🔧 bash · 12.5s` — 正在运行的工具及耗时；模型显式设置了超时上限时显示
-  预算：`🔧 bash · 12.5s / 30s`；内容类工具额外显示输入 token
-  估算：`🔧 edit · 2.5s · 567 tokens`；带提示词的 `task`/`subagent` 调用（包括续跑）会显示
-  提示词 token 估算，例如 `🔧 task · 2.5s · ~567 prompt tokens`（不代表子代理上下文或计费用量）
+  预算：`🔧 bash · 12.5s / 30s`。内容类工具显示输入 token 估算值；
+  `task`/`subagent` 显示提示词大小，不含子代理上下文。
 - `🤔 Thinking · 12.0s · 1,234 tokens` — 耗时在前，推理 token 数（估算）
   在后
 - `⠋ Working · 3.2s · 567 tokens` — 动画转圈图标，该阶段耗时在前，已累计
   token 在后
-- `⏳ Waiting · 1.5s` — 等待首字节输出阶段
-- `✅ Done · 1m 30s · 14:30:22` — 上一轮完成耗时与本地时间
+- `⏳ Waiting · 1.5s` — 等待模型输出、权限确认或表单回复
+- `✅ Done · 1m 30s · 14:30:22` — 从用户发消息到本轮空闲，包含工具执行时间；缺少空闲记录时使用最后一步完成时间
 - `❌ Failed` — 终态失败的回合明确显示，不伪装成空闲
 
-新状态经 300ms 驻留后替换当前显示（消除快速切换闪烁），而显示中的数字——
-转圈与计时——每心跳持续实时跳动，状态行永不冻结、永不像卡住。token 数为
-估算（中英感知），非计费口径。
+切换实时状态时，时间和 token 首帧归零。下次刷新计入当前状态的全部内容，包括首批数据。生成工具参数与执行工具分别计数。运行中追加消息（steer）不改变当前阶段，也不重置计时或计数。token 是估算值，不代表计费用量。完成时单独显示整轮耗时。
 
 ### 通知弹窗
 
@@ -82,14 +81,14 @@ TLS/证书错误只有精确的 Bun 错误码并搭配精确的
 
 ## 安装
 
-支持 OpenCode V1 **>=1.19.0**，以及按 OpenCode V2 **2.0.27** API 适配的版本。同一个包提供服务端恢复与 TUI 状态行；服务端插件会自动注册对应的 TUI 扩展。
+仅支持 OpenCode **V2**，按 2.5.1 API 开发。同一个包提供服务端恢复与终端状态行。
 
-### OpenCode V2（推荐）
+仍在使用 OpenCode V1 的用户请保留 0.2.1。
 
 为当前 CLI 用户安装固定版本：
 
 ```sh
-opencode plugin add @alexsun-top/opencode-turbo@0.2.1
+opencode plugin add @alexsun-top/opencode-turbo@0.3.0
 opencode plugin list
 ```
 
@@ -99,7 +98,7 @@ opencode plugin list
 
 ```json
 {
-  "plugins": ["@alexsun-top/opencode-turbo@0.2.1"]
+  "plugins": ["@alexsun-top/opencode-turbo@0.3.0"]
 }
 ```
 
@@ -108,7 +107,7 @@ opencode plugin list
 ```json
 {
   "plugins": [{
-    "package": "@alexsun-top/opencode-turbo@0.2.1",
+    "package": "@alexsun-top/opencode-turbo@0.3.0",
     "options": { "stallTimeoutMs": 1800000, "emptyOutput": true }
   }]
 }
@@ -116,29 +115,7 @@ opencode plugin list
 
 OpenCode 通常会监视服务端配置并自动重载，无需重启服务端。如果已打开的终端 CLI 没有显示状态行，只需重新打开 CLI。
 
-V2 终端客户端设置使用全局 `~/.config/opencode/cli.json`，取代 V1 的 `tui.json` / `tui.jsonc` 位置；仅当 `cli.json` 不存在时才会迁移，旧文件会保留。不要创建项目本地的 `cli.json`。
-
-参考：[V2 插件指南](https://opencode.ai/v2/docs/plugins)、[V2 配置说明](https://opencode.ai/v2/docs/config)和[V1 终端配置迁移说明](https://opencode.ai/v2/docs/migrate-v1#terminal-client-configuration)。
-
-### OpenCode V1（>=1.19.0）
-
-V1 使用单数 `plugin` 配置键；传选项时使用二元组：
-
-```json
-{
-  "plugin": ["@alexsun-top/opencode-turbo@0.2.1"]
-}
-```
-
-V1 选项作为二元组第二项传入：
-
-```json
-{
-  "plugin": [
-    ["@alexsun-top/opencode-turbo@0.2.1", { "stallTimeoutMs": 1800000, "emptyOutput": true }]
-  ]
-}
-```
+终端客户端设置使用全局 `~/.config/opencode/cli.json`。参考 [V2 插件指南](https://opencode.ai/docs/build/plugins)。
 
 - `stallTimeoutMs`（默认 `1800000`，即 30 分钟）：判定为卡顿前的静默时长；
   `0` 关闭看门狗。
@@ -146,17 +123,11 @@ V1 选项作为二元组第二项传入：
 
 ### 本地开发
 
-V1 和 V2 都指向包目录；V2 使用复数键 `plugins`，V1 使用单数键 `plugin`。V2 会从包目录同时解析共享的服务端与 TUI 导出，不要直接指向 `src/index.ts`：
+将 `plugins` 指向包目录，同时加载服务端与终端入口，不要直接指向 `src/index.ts`：
 
 ```json
 {
   "plugins": ["file:///path/to/opencode-turbo"]
-}
-```
-
-```json
-{
-  "plugin": ["file:///path/to/opencode-turbo"]
 }
 ```
 

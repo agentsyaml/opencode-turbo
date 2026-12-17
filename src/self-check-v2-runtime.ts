@@ -31,6 +31,14 @@ check(!!messages[1]?.info?.error && (messages[1]?.info?.error as { data?: { stat
 check(normalizeV2Messages("s", undefined).length === 0, "rejects absent message arrays")
 const idleFailure = normalizeV2Messages("s", [{ id: "a2", type: "assistant", time: { created: 4 }, content: [] }, { id: "idle2", type: "idle", outcome: "failed", error: { type: "provider.internal", message: "Service unavailable" }, time: { created: 5 } }])
 check(idleFailure.at(-1)?.info?.finish === "error" && !!idleFailure.at(-1)?.info?.error, "attaches V2 idle-marker failure to the last assistant")
+for (const boundary of [{ type: "user", id: "new" }, { type: "idle", outcome: "succeeded" }]) {
+  const history = normalizeV2Messages("s", [
+    { type: "assistant", id: "previous", finish: "stop", content: [{ type: "text", text: "done" }] },
+    boundary, { type: "synthetic", text: "notification" },
+    { type: "idle", outcome: "failed", error: { type: "provider.internal", message: "Service unavailable" } },
+  ])
+  check(!history[0].info?.error, "an early failure leaves the previous answer intact")
+}
 
 const pending: OpenCodeEvent[] = []
 let wake: (() => void) | undefined
@@ -195,4 +203,17 @@ send(event("session.execution.failed", { sessionID: "s", error: { type: "provide
 await new Promise((resolve) => setTimeout(resolve, 50))
 check(sentPrompts.length === sessionPromptBase + 2, "disposed V2 plugin cannot restart recovery")
 
+pending.length = 0
+const stop = await v2Setup({ ...setupContext, options: { stallTimeoutMs: 0 } })
+const before = sentPrompts.length
+transcript = [{ id: "u", type: "user", text: "task" }, { id: "think", type: "assistant",
+  content: [{ type: "reasoning", text: "private" }], error: { type: "aborted", message: "Step interrupted" } }]
+for (const reason of ["user", "shutdown", "superseded", "inactivity"]) {
+  send(event("session.execution.interrupted", { sessionID: reason, reason }))
+}
+await new Promise(resolve => setTimeout(resolve, 500))
+check(sentPrompts.length === before + 1 && sentPrompts[before]?.sessionID === "inactivity", "only inactivity resumes reasoning")
+check(!JSON.stringify(sentPrompts[before]).includes("private"), "never replay reasoning")
+check(sentPrompts[before]?.resume === true && sentPrompts[before]?.delivery === "queue", "resume the idle session without steering other work")
+await stop?.()
 console.log("ok: V2 runtime integration")

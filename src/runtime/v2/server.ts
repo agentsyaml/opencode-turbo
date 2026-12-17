@@ -1,10 +1,9 @@
 import type { OpenCodeEvent } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin"
-import type { Hooks, Plugin as V1Plugin, PluginInput, PluginOptions } from "@opencode-ai/plugin"
-import type { Event as V1Event } from "@opencode-ai/sdk"
 import { normalizeV2Error, normalizeV2Messages } from "../recovery"
 import { turboRpc } from "../../v2-rpc"
-import entry from "../../index"
+import { createEngine } from "../../index"
+import { isEmptyOutput } from "../../stall"
 
 type LegacyEvent = { type: string; properties: Record<string, unknown> }
 type Scope = { directory: string; workspaceID?: string }
@@ -66,6 +65,7 @@ function legacyEvents(event: OpenCodeEvent): LegacyEvent[] {
     case "session.execution.failed":
       return [{ type: "session.error", properties: { sessionID: event.data.sessionID, error: normalizeV2Error(event.data.error) } }]
     case "session.execution.interrupted":
+      if (event.data.reason === "inactivity") return []
       return [{ type: "session.error", properties: { sessionID: event.data.sessionID, error: new DOMException(event.data.reason, "AbortError") } }]
     case "session.inbox.delivered":
       return []
@@ -99,6 +99,17 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
   const owner = scopeOf(context.location)
   const statuses = new Map<string, { type: string }>()
   const executionEpochs = new Map<string, number>()
+  const timedOut = new Map<string, string>()
+  const canResume = (error: unknown) => !error || (error as { name?: string }).name === "aborted"
+  const readMessages = async (sessionID: string) => {
+    const messages = normalizeV2Messages(sessionID, await context.session.context({ sessionID }))
+    const last = messages.at(-1)
+    if (last?.info?.id && timedOut.get(sessionID) === last.info.id && canResume(last.info.error) && isEmptyOutput(last)) {
+      last.info.error = undefined
+      last.info.finish = "stop"
+    }
+    return messages
+  }
   const ownershipEpochs = new Map<string, number>()
   const scopes = new Map<string, Scope>()
   const rememberedSessions = new Set<string>()
@@ -127,12 +138,13 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
     return lookup
   }
   const rpc = await context.rpc.register(turboRpc, {})
-  const client = {
-    session: {
-      get: async ({ path }: { path: { id: string } }) => ({ data: await context.session.get({ sessionID: path.id }) }),
-      messages: async ({ path }: { path: { id: string } }) => ({ data: normalizeV2Messages(path.id, await context.session.context({ sessionID: path.id })) }),
-      status: async () => ({ data: Object.fromEntries([...statuses].filter(([sessionID]) => !unknownPermissions.has(sessionID))) }),
-      prompt: async ({ path, body }: { path: { id: string }; body: { messageID: string; parts: Array<{ type: string; text?: string; url?: string; filename?: string }> } }) => {
+  const hooks = createEngine({
+      statusRequired: true,
+      session: sessionID => context.session.get({ sessionID }),
+      messages: readMessages,
+      status: async sessionID => unknownPermissions.has(sessionID) ? undefined : statuses.get(sessionID)?.type,
+      prompt: async body => {
+        const path = { id: body.sessionID }
         const executionEpoch = executionEpochs.get(path.id)
         const ownershipEpoch = ownershipEpochs.get(path.id) ?? 0
         const currentScope = scopes.get(path.id)
@@ -144,7 +156,7 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
         if (controller.signal.aborted || executionEpochs.get(path.id) !== executionEpoch || (ownershipEpochs.get(path.id) ?? 0) !== ownershipEpoch || !sameScope(owner, latestScope) || !sameScope(currentScope, latestScope) || !sameScope(owner, liveScope)) throw new DOMException("Session ownership changed", "AbortError")
         if (unknownPermissions.has(path.id) || statuses.get(path.id)?.type !== "idle") throw { name: "APIError", data: { message: "Session is not idle or pending requests are unknown", statusCode: 409 } }
         const text = body.parts.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n")
-        const files = body.parts.filter((part) => part.type === "file" && part.url).map((part) => ({ uri: part.url!, name: part.filename }))
+        const files = body.parts.flatMap(part => part.type === "file" && part.url ? [{ uri: part.url, name: part.filename }] : [])
         const ids = recoveryPrompts.get(path.id) ?? new Map<string, string>()
         ids.set(body.messageID, body.messageID)
         recoveryPrompts.set(path.id, ids)
@@ -152,12 +164,11 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
         pending.set(body.messageID, text)
         pendingRecoveryPrompts.set(path.id, pending)
         try {
-          const admitted = await context.session.prompt({ sessionID: path.id, id: body.messageID, text, files })
+          const admitted = await context.session.prompt({ sessionID: path.id, id: body.messageID, text, files, delivery: "queue", resume: true })
           if (pendingRecoveryPrompts.get(path.id) === pending && pending.has(body.messageID)) ids.set(admitted.id, body.messageID)
           inboxKinds.set(admitted.id, { sessionID: path.id, type: "user" })
           pending.delete(body.messageID)
           if (!pending.size) pendingRecoveryPrompts.delete(path.id)
-          return { data: admitted }
         } catch (error) {
           pending.delete(body.messageID)
           if (!pending.size) pendingRecoveryPrompts.delete(path.id)
@@ -166,12 +177,7 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
           throw normalizeV2Error(error)
         }
       },
-    },
-    tui: { showToast: async () => ({}) },
-  } as unknown as PluginInput["client"]
-  const sender = (sessionID: string, toast: object) => rpc.events.emit("toast", { ...toast, sessionID, location: owner! })
-  const options = { ...context.options, notificationSender: sender, statusRequired: true } as PluginOptions
-  const hooks = await (entry.server as V1Plugin)({ client } as PluginInput, options) as Hooks
+  }, context.options ?? {}, (sessionID, toast) => rpc.events.emit("toast", { ...toast, sessionID, location: owner! }))
   const controller = new AbortController()
   let stopped = false
   const stop = async () => {
@@ -187,6 +193,7 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
     inboxKinds.clear()
     scopes.clear()
     executionEpochs.clear()
+    timedOut.clear()
     ownershipEpochs.clear()
     scopeLookups.clear()
     try { await hooks.dispose?.() }
@@ -194,7 +201,7 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
   }
   const deliverUserInbox = async (sessionID: string, inboxID: string, promptID?: string) => {
     if (controller.signal.aborted || !sameScope(owner, scopes.get(sessionID))) return
-    await hooks.event?.({ event: { type: "message.updated", properties: { info: { id: promptID ?? inboxID, sessionID, role: "user" } } } as unknown as V1Event })
+    await hooks.event?.({ event: { type: "message.updated", properties: { info: { id: promptID ?? inboxID, sessionID, role: "user" } } } })
     if (promptID) deliveredRecoveryPrompts.set(sessionID, promptID)
     else { recoveryPrompts.delete(sessionID); pendingRecoveryPrompts.delete(sessionID); deliveredRecoveryPrompts.delete(sessionID) }
   }
@@ -215,7 +222,7 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
     unknownPermissions.delete(sessionID)
     for (const request of requests) {
       if (!current() || resolvedPermissions.has(`${sessionID}:${request.id}`)) continue
-      await hooks.event?.({ event: { type: "permission.asked", properties: { ...request, requestID: request.id } } as unknown as V1Event })
+      await hooks.event?.({ event: { type: "permission.asked", properties: { ...request, requestID: request.id } } })
     }
     })().catch(() => { if (current()) permissionSnapshots.delete(sessionID) })
   }
@@ -224,18 +231,20 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
       for await (const event of context.event.subscribe({ signal: controller.signal })) {
         const sessionID = sessionOf(event)
         if (!sessionID) continue
+        if (event.type === "session.execution.started" || event.type === "session.execution.interrupted" ||
+            event.type === "session.deleted" || event.type === "session.moved" || event.type === "session.inbox.enqueued") timedOut.delete(sessionID)
         const scope = eventScope(event) ?? scopes.get(sessionID) ?? await lookupScope(sessionID)
         if (event.type === "session.moved") {
           ownershipEpochs.set(sessionID, (ownershipEpochs.get(sessionID) ?? 0) + 1)
           const previousScope = scopes.get(sessionID) ?? ("location" in event ? scopeOf(event.location) : undefined)
           if (sameScope(owner, previousScope) && !sameScope(owner, scope)) {
-            await hooks.event?.({ event: { type: "session.deleted", properties: { info: { id: sessionID } } } as unknown as V1Event })
+            await hooks.event?.({ event: { type: "session.deleted", properties: { info: { id: sessionID } } } })
           }
           if (sameScope(owner, scope)) {
             scopes.set(sessionID, scope!)
             rememberedSessions.add(sessionID)
             void context.session.get({ sessionID }).then((session) => {
-              if (!controller.signal.aborted && sameScope(owner, scopes.get(sessionID))) return hooks.event?.({ event: { type: "session.created", properties: { info: { id: sessionID, parentID: session.parentID } } } as unknown as V1Event })
+              if (!controller.signal.aborted && sameScope(owner, scopes.get(sessionID))) return hooks.event?.({ event: { type: "session.created", properties: { info: { id: sessionID, parentID: session.parentID } } } })
             }).catch(() => { rememberedSessions.delete(sessionID) })
           } else { scopes.delete(sessionID); rememberedSessions.delete(sessionID); scopeLookups.delete(sessionID) }
           statuses.delete(sessionID); executionEpochs.delete(sessionID); permissionSnapshots.delete(sessionID); unknownPermissions.delete(sessionID); recoveryPrompts.delete(sessionID); pendingRecoveryPrompts.delete(sessionID); deliveredRecoveryPrompts.delete(sessionID)
@@ -244,7 +253,8 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
         }
         if (!sameScope(owner, scope)) continue
         scopes.set(sessionID, scope!)
-        if (event.type === "session.status" || event.type === "session.execution.started" || event.type === "session.execution.failed" || event.type === "session.execution.succeeded" || event.type === "session.retry.scheduled") snapshotSessionPermissions(sessionID)
+        if (event.type === "session.status" || event.type === "session.execution.started" || event.type === "session.execution.failed" || event.type === "session.execution.succeeded" || event.type === "session.retry.scheduled" ||
+            (event.type === "session.execution.interrupted" && event.data.reason === "inactivity")) snapshotSessionPermissions(sessionID)
         const converted = legacyEvents(event)
         if (event.type === "session.status") statuses.set(sessionID, { type: event.data.status.type })
         if (event.type === "session.execution.started") { statuses.set(sessionID, { type: "running" }); executionEpochs.set(sessionID, (executionEpochs.get(sessionID) ?? 0) + 1) }
@@ -274,11 +284,12 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
         if ((event.type === "session.execution.started" || event.type === "session.status" && event.data.status.type !== "idle") && !rememberedSessions.has(sessionID)) {
           rememberedSessions.add(sessionID)
           void context.session.get({ sessionID }).then((session) => {
-            if (!controller.signal.aborted && sameScope(owner, scopes.get(sessionID))) return hooks.event?.({ event: { type: "session.updated", properties: { info: { id: sessionID, parentID: session.parentID } } } as unknown as V1Event })
+            if (!controller.signal.aborted && sameScope(owner, scopes.get(sessionID))) return hooks.event?.({ event: { type: "session.updated", properties: { info: { id: sessionID, parentID: session.parentID } } } })
           }).catch(() => { rememberedSessions.delete(sessionID) })
         }
-        for (const item of converted) await hooks.event?.({ event: item as unknown as V1Event })
-        if (event.type === "session.execution.interrupted" || event.type === "session.deleted") {
+        for (const item of converted) await hooks.event?.({ event: item })
+        const inactivity = event.type === "session.execution.interrupted" && event.data.reason === "inactivity"
+        if (event.type === "session.execution.interrupted" && !inactivity || event.type === "session.deleted") {
           recoveryPrompts.delete(sessionID); pendingRecoveryPrompts.delete(sessionID); deliveredRecoveryPrompts.delete(sessionID)
         }
         if (event.type === "session.inbox.delivered") {
@@ -297,15 +308,23 @@ export const v2Setup: Plugin.Plugin["setup"] = async (context: Plugin.Context) =
             }).catch(() => {})
           }
         }
-        if (event.type === "session.execution.succeeded") {
+        if (event.type === "session.execution.succeeded" || inactivity) {
           const epoch = executionEpochs.get(sessionID)
           void context.session.context({ sessionID }).then(async (transcript) => {
             if (controller.signal.aborted || executionEpochs.get(sessionID) !== epoch || statuses.get(sessionID)?.type !== "idle") return
-            const info = normalizeV2Messages(sessionID, transcript).at(-1)?.info
+            const last = normalizeV2Messages(sessionID, transcript).at(-1)
+            const info = last?.info
+            if (inactivity) {
+              if (!info?.id || info.role !== "assistant" || !canResume(info.error) ||
+                  !last?.parts?.some(part => part.type === "reasoning") || !isEmptyOutput(last)) return
+              timedOut.set(sessionID, info.id)
+              info.error = undefined
+              info.finish = "stop"
+            }
             const promptID = deliveredRecoveryPrompts.get(sessionID)
             recoveryPrompts.delete(sessionID)
             deliveredRecoveryPrompts.delete(sessionID)
-            if (info?.role === "assistant") await hooks.event?.({ event: { type: "message.updated", properties: { info: { ...info, parentID: promptID } } } as unknown as V1Event })
+            if (info?.role === "assistant") await hooks.event?.({ event: { type: "message.updated", properties: { info: { ...info, parentID: promptID } } } })
           }).catch(() => {})
         }
       }

@@ -1,7 +1,7 @@
 // Stall-watchdog and empty-output self-checks for opencode-turbo.
 // Run with: bun run src/self-check-stall.ts
 
-import type { PluginInput } from "@opencode-ai/plugin"
+import type { PluginInput } from "./self-check-recovery-races"
 import { EMPTY_CONTINUATION, PREFLIGHT_GIVE_UP_MS, createState, targetAssistant, type MessageLike, type SessionState } from "./core.ts"
 import { createRecovery } from "./recovery.ts"
 import "./self-check-recovery-races.ts"
